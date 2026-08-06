@@ -1,0 +1,69 @@
+name: Custom Windows Build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: custom-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout selected custom branch
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          key: custom-windows
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecars/cockpit-cliproxy/go.mod
+          cache-dependency-path: sidecars/cockpit-cliproxy/go.sum
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Run focused account-pool tests
+        run: node --test src/utils/codexImportPreferences.test.ts src/utils/codexLocalAccessAccounts.test.ts
+
+      - name: Type-check frontend
+        run: npm run typecheck
+
+      - name: Build unsigned Windows bundle
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx tauri build --ci --config src-tauri/tauri.ci.conf.json
+
+      - name: Record bundle checksums
+        shell: powershell
+        run: |
+          Get-ChildItem -Path target/release/bundle -Recurse -File |
+            Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $($_.Path.Substring($PWD.Path.Length + 1))" } |
+            Set-Content -Encoding utf8 target/release/bundle/SHA256SUMS.txt
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-tools-custom-windows
+          retention-days: 30
+          if-no-files-found: error
+          path: target/release/bundle
