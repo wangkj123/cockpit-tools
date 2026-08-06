@@ -57,10 +57,14 @@ jobs:
       - name: Record bundle checksums
         shell: powershell
         run: |
-          Get-ChildItem -Path target/release/bundle -Recurse -File |
+          $bundle = (Resolve-Path target/release/bundle).Path
+          Get-ChildItem -Path $bundle -Recurse -File |
             Get-FileHash -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  $($_.Path.Substring($PWD.Path.Length + 1))" } |
-            Set-Content -Encoding utf8 target/release/bundle/SHA256SUMS.txt
+            ForEach-Object {
+              $relative = $_.Path.Substring($bundle.Length + 1).Replace('\', '/')
+              "$($_.Hash)  $relative"
+            } |
+            Set-Content -Encoding utf8 (Join-Path $bundle SHA256SUMS.txt)
 
       - name: Upload Windows bundle
         uses: actions/upload-artifact@v4
