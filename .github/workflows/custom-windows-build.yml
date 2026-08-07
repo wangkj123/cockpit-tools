@@ -31,6 +31,18 @@ jobs:
           go-version-file: sidecars/cockpit-cliproxy/go.mod
           cache-dependency-path: sidecars/cockpit-cliproxy/go.sum
 
+      - name: Test Cockpit sidecar hot routing
+        working-directory: sidecars/cockpit-cliproxy
+        run: go test .
+
+      - name: Test CLIProxy config reload hook
+        working-directory: sidecars/cockpit-cliproxy/cdk/CLIProxyAPI
+        run: go test ./sdk/cliproxy
+
+      - name: Test Codex API route fingerprint
+        working-directory: src-tauri
+        run: cargo test codex_local_access::tests::sidecar_fingerprint
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
