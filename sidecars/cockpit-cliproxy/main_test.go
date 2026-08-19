@@ -898,6 +898,59 @@ func TestAPIKeyPriorityStateOrdersFallbackAccountsWithoutRestart(t *testing.T) {
 	}
 }
 
+func TestRuntimeScopeAndPlanPriorityApplyWithoutRestart(t *testing.T) {
+	tempDir := t.TempDir()
+	priorityPath := filepath.Join(tempDir, "api-key-priorities.json")
+	writeState := func(value string, tick int) {
+		if err := os.WriteFile(priorityPath, []byte(value), 0o600); err != nil {
+			t.Fatalf("write runtime routing state: %v", err)
+		}
+		updatedAt := time.Now().Add(time.Duration(tick) * time.Second)
+		if err := os.Chtimes(priorityPath, updatedAt, updatedAt); err != nil {
+			t.Fatalf("advance runtime routing timestamp: %v", err)
+		}
+	}
+	// Cockpit-native priority: 0 = highest (K12), larger numbers = lower rank.
+	// K12 and Team share tier 0; Plus and Pro share tier 50 (fallback).
+	writeState(`{
+		"accountIds":{"key-pool":["k12-a","team-b","plus-c","pro-d"]},
+		"accountPriorities":{"k12-a":0,"team-b":0,"plus-c":50,"pro-d":50}
+	}`, 1)
+
+	accounts := []*accountSpec{
+		{ID: "k12-a", AuthID: "k12-a.json"},
+		{ID: "team-b", AuthID: "team-b.json"},
+		{ID: "plus-c", AuthID: "plus-c.json"},
+		{ID: "pro-d", AuthID: "pro-d.json"},
+	}
+	m := &manifest{accountByID: map[string]*accountSpec{}, accountByAuthID: map[string]*accountSpec{}}
+	auths := make([]*coreauth.Auth, 0, len(accounts))
+	for _, account := range accounts {
+		m.accountByID[account.ID] = account
+		m.accountByAuthID[account.AuthID] = account
+		auths = append(auths, &coreauth.Auth{ID: account.AuthID, Provider: "codex", Status: coreauth.StatusActive})
+	}
+	selector := &cockpitSelector{manifest: m, priorities: newAPIKeyPriorityStateStore(priorityPath)}
+	ctx := context.WithValue(context.Background(), clientAPIKeyContextKey, &apiKeySpec{ID: "key-pool"})
+
+	primary := selector.filterHighestRuntimePriority(selector.filterAuthsForAPIKeyScope(ctx, auths))
+	if len(primary) != 2 || primary[0].ID != "k12-a.json" || primary[1].ID != "team-b.json" {
+		t.Fatalf("K12 and Team should be the active primary tier: %#v", primary)
+	}
+	auths[0].Disabled = true
+	auths[1].Disabled = true
+	available := []*coreauth.Auth{auths[2], auths[3]}
+	fallback := selector.filterHighestRuntimePriority(available)
+	if len(fallback) != 2 || fallback[0].ID != "plus-c.json" || fallback[1].ID != "pro-d.json" {
+		t.Fatalf("Plus and Pro should share the fallback tier: %#v", fallback)
+	}
+
+	writeState(`{"accountIds":{"key-pool":[]},"accountPriorities":{}}`, 2)
+	if got := selector.filterAuthsForAPIKeyScope(ctx, auths); len(got) != 0 {
+		t.Fatalf("known empty runtime scope must disable every account: %#v", got)
+	}
+}
+
 func TestCockpitSessionAffinitySeparatesClientAPIKeyScopes(t *testing.T) {
 	highQuotaAccount := &accountSpec{
 		ID:       "account-high",
@@ -3940,6 +3993,34 @@ func TestSanitizeCodexAlphaSearchBodyRemovesLocalRoutingFields(t *testing.T) {
 	}
 	if !strings.Contains(string(out), `"query":"hello"`) || !strings.Contains(string(out), `"id":"sess-1"`) {
 		t.Fatalf("expected search fields preserved: %s", out)
+	}
+}
+
+func TestSanitizeUnsupportedCodexClientBodyDropsRetention(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"model":"gpt-5.6-sol","input":"hi","prompt_cache_retention":"24h","prompt_cache_options":{"max_age":3600},"safety_identifier":"sid"}`)
+	out := sanitizeUnsupportedCodexClientBody(body)
+	for _, field := range []string{"prompt_cache_retention", "prompt_cache_options", "safety_identifier"} {
+		if strings.Contains(string(out), field) {
+			t.Fatalf("%s survived: %s", field, out)
+		}
+	}
+	if !strings.Contains(string(out), `"model":"gpt-5.6-sol"`) || !strings.Contains(string(out), `"input":"hi"`) {
+		t.Fatalf("expected request fields preserved: %s", out)
+	}
+}
+
+func TestSanitizeUnsupportedCodexClientHeadersDropsRetention(t *testing.T) {
+	t.Parallel()
+	headers := http.Header{}
+	headers.Set("X-Codex-Turn-Metadata", `{"prompt_cache_key":"cache-1","prompt_cache_retention":"24h","turn_id":"turn-1"}`)
+	sanitizeUnsupportedCodexClientHeaders(headers)
+	got := headers.Get("X-Codex-Turn-Metadata")
+	if strings.Contains(got, "prompt_cache_retention") {
+		t.Fatalf("header retention survived: %s", got)
+	}
+	if !strings.Contains(got, `"prompt_cache_key":"cache-1"`) || !strings.Contains(got, `"turn_id":"turn-1"`) {
+		t.Fatalf("expected turn metadata preserved: %s", got)
 	}
 }
 
