@@ -220,22 +220,60 @@ func (l *apiKeyTokenLimiter) addUsage(spec *apiKeySpec, totalTokens int64) {
 type apiKeyPriorityState struct {
 	PriorityAccountIDs  map[string][]string `json:"priorityAccountIds"`
 	PreferredAccountIDs map[string]string   `json:"preferredAccountIds"`
+	AccountPriorities   map[string]int      `json:"accountPriorities"`
+	AccountIDs          map[string][]string `json:"accountIds"`
 }
 
 type apiKeyPriorityStateStore struct {
-	path            string
-	mu              sync.RWMutex
-	lastModUnixNano int64
-	priorities      map[string][]string
+	path              string
+	mu                sync.RWMutex
+	lastModUnixNano   int64
+	priorities        map[string][]string
+	accountPriorities map[string]int
+	scopes            map[string][]string
+	scopeKnown        map[string]bool
 }
 
 func newAPIKeyPriorityStateStore(manifestPath string) *apiKeyPriorityStateStore {
 	store := &apiKeyPriorityStateStore{
-		path:       filepath.Join(filepath.Dir(manifestPath), "api-key-priorities.json"),
-		priorities: make(map[string][]string),
+		path:              filepath.Join(filepath.Dir(manifestPath), "api-key-priorities.json"),
+		priorities:        make(map[string][]string),
+		accountPriorities: make(map[string]int),
+		scopes:            make(map[string][]string),
+		scopeKnown:        make(map[string]bool),
 	}
 	store.reloadIfChanged()
 	return store
+}
+
+func normalizeRuntimeAccountID(value string) string {
+	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(value), ".json"))
+}
+
+func (s *apiKeyPriorityStateStore) accountScopeForSpec(spec *apiKeySpec) ([]string, bool) {
+	if s == nil || spec == nil {
+		return nil, false
+	}
+	s.reloadIfChanged()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, key := range []string{strings.TrimSpace(spec.ID), strings.TrimSpace(spec.Key)} {
+		if key != "" && s.scopeKnown[key] {
+			return append([]string(nil), s.scopes[key]...), true
+		}
+	}
+	return nil, false
+}
+
+func (s *apiKeyPriorityStateStore) accountPriority(accountID string) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.reloadIfChanged()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	priority, ok := s.accountPriorities[normalizeRuntimeAccountID(accountID)]
+	return priority, ok
 }
 
 func (s *apiKeyPriorityStateStore) priorityAccountIDs(apiKeyID string) []string {
@@ -302,9 +340,39 @@ func (s *apiKeyPriorityStateStore) reloadIfChanged() {
 			next[apiKeyID] = []string{accountID}
 		}
 	}
+	nextScopes := make(map[string][]string, len(state.AccountIDs))
+	nextScopeKnown := make(map[string]bool, len(state.AccountIDs))
+	for apiKeyID, accountIDs := range state.AccountIDs {
+		apiKeyID = strings.TrimSpace(apiKeyID)
+		if apiKeyID == "" {
+			continue
+		}
+		nextScopeKnown[apiKeyID] = true
+		seen := make(map[string]struct{}, len(accountIDs))
+		for _, raw := range accountIDs {
+			accountID := normalizeRuntimeAccountID(raw)
+			if accountID == "" {
+				continue
+			}
+			if _, exists := seen[accountID]; exists {
+				continue
+			}
+			seen[accountID] = struct{}{}
+			nextScopes[apiKeyID] = append(nextScopes[apiKeyID], accountID)
+		}
+	}
+	nextAccountPriorities := make(map[string]int, len(state.AccountPriorities))
+	for raw, priority := range state.AccountPriorities {
+		if accountID := normalizeRuntimeAccountID(raw); accountID != "" {
+			nextAccountPriorities[accountID] = priority
+		}
+	}
 	s.mu.Lock()
 	s.lastModUnixNano = modifiedAt
 	s.priorities = next
+	s.accountPriorities = nextAccountPriorities
+	s.scopes = nextScopes
+	s.scopeKnown = nextScopeKnown
 	s.mu.Unlock()
 }
 
@@ -2576,6 +2644,10 @@ func (s *cockpitSelector) Pick(ctx context.Context, provider, model string, opts
 	if len(available) == 0 {
 		return nil, noAuthAvailableError(quotaReserveReasons)
 	}
+	available = s.filterHighestRuntimePriority(available)
+	if len(available) == 0 {
+		return nil, noAuthAvailableError(quotaReserveReasons)
+	}
 
 	s.mu.Lock()
 	start := s.cursor
@@ -2659,13 +2731,19 @@ func (s *cockpitSelector) filterAuthsForAPIKeyScope(ctx context.Context, auths [
 		return auths
 	}
 	spec, _ := ctx.Value(clientAPIKeyContextKey).(*apiKeySpec)
-	if spec == nil || len(spec.AccountIDs) == 0 {
+	if spec == nil {
+		return auths
+	}
+	accountIDs := spec.AccountIDs
+	if runtimeScope, known := s.priorities.accountScopeForSpec(spec); known {
+		accountIDs = runtimeScope
+	} else if len(accountIDs) == 0 {
 		return auths
 	}
 
-	allowedAccountIDs := make(map[string]struct{}, len(spec.AccountIDs))
-	for _, accountID := range spec.AccountIDs {
-		if accountID = strings.TrimSpace(accountID); accountID != "" {
+	allowedAccountIDs := make(map[string]struct{}, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID = normalizeRuntimeAccountID(accountID); accountID != "" {
 			allowedAccountIDs[accountID] = struct{}{}
 		}
 	}
@@ -2676,14 +2754,49 @@ func (s *cockpitSelector) filterAuthsForAPIKeyScope(ctx context.Context, auths [
 	scoped := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
 		account := s.accountForAuth(auth)
-		if account == nil {
-			continue
+		accountID := normalizeRuntimeAccountID(auth.ID)
+		if account != nil {
+			accountID = normalizeRuntimeAccountID(account.ID)
 		}
-		if _, allowed := allowedAccountIDs[account.ID]; allowed {
+		if _, allowed := allowedAccountIDs[accountID]; allowed {
 			scoped = append(scoped, auth)
 		}
 	}
 	return scoped
+}
+
+func (s *cockpitSelector) filterHighestRuntimePriority(auths []*coreauth.Auth) []*coreauth.Auth {
+	if s == nil || s.priorities == nil || len(auths) == 0 {
+		return auths
+	}
+	// Priority is a Cockpit-native rank where 0 = highest and larger numbers = lower rank.
+	// We keep only the accounts sharing the lowest (best) priority value.
+	best := -1
+	managed := false
+	byPriority := make(map[int][]*coreauth.Auth)
+	for _, auth := range auths {
+		account := s.accountForAuth(auth)
+		accountID := normalizeRuntimeAccountID(auth.ID)
+		if account != nil {
+			accountID = normalizeRuntimeAccountID(account.ID)
+		}
+		priority, ok := s.priorities.accountPriority(accountID)
+		if !ok {
+			continue
+		}
+		managed = true
+		if priority < 0 {
+			continue
+		}
+		byPriority[priority] = append(byPriority[priority], auth)
+		if best < 0 || priority < best {
+			best = priority
+		}
+	}
+	if !managed || best < 0 {
+		return auths
+	}
+	return byPriority[best]
 }
 
 func (s *cockpitSelector) maxConcurrentImageRequests() int {
@@ -3333,10 +3446,11 @@ func (h *authHook) OnResult(ctx context.Context, result coreauth.Result) {
 		requestKind = requestKindFromPath(internallogging.GetEndpoint(ctx))
 	}
 	model := strings.TrimSpace(result.Model)
-	if model == "" {
-		if requestModel, _ := ctx.Value(requestModelContextKey).(string); strings.TrimSpace(requestModel) != "" {
-			model = strings.TrimSpace(requestModel)
-		}
+	// Diagnostics are consumed by the pool guard as client-request evidence.
+	// Prefer the requested model over an upstream alias so auth failures and
+	// model-specific exclusions are attributed to the model the user invoked.
+	if requestModel, _ := ctx.Value(requestModelContextKey).(string); strings.TrimSpace(requestModel) != "" {
+		model = strings.TrimSpace(requestModel)
 	}
 	account := h.accountForAuthID(result.AuthID)
 	status := 0
@@ -3536,13 +3650,19 @@ func (r *sidecarRuntime) CodexAlphaSearch(ctx context.Context, model string, bod
 	return resp.StatusCode, resp.Header.Clone(), payload, nil
 }
 
-func sanitizeCodexAlphaSearchBody(body []byte) []byte {
+var unsupportedCodexClientFields = []string{
+	"prompt_cache_retention",
+	"prompt_cache_options",
+	"safety_identifier",
+}
+
+func deleteJSONObjectFields(body []byte, fields []string) []byte {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
 		return body
 	}
 	removed := false
-	for _, field := range []string{"prompt_cache_key", "prompt_cache_retention"} {
+	for _, field := range fields {
 		if _, exists := payload[field]; exists {
 			delete(payload, field)
 			removed = true
@@ -3556,6 +3676,44 @@ func sanitizeCodexAlphaSearchBody(body []byte) []byte {
 		return body
 	}
 	return sanitized
+}
+
+func sanitizeUnsupportedCodexClientBody(body []byte) []byte {
+	return deleteJSONObjectFields(body, unsupportedCodexClientFields)
+}
+
+func sanitizeUnsupportedCodexClientHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	raw := strings.TrimSpace(headers.Get("X-Codex-Turn-Metadata"))
+	if raw == "" {
+		return
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+		return
+	}
+	changed := false
+	for _, field := range unsupportedCodexClientFields {
+		if _, exists := obj[field]; exists {
+			delete(obj, field)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return
+	}
+	headers.Set("X-Codex-Turn-Metadata", string(encoded))
+}
+
+func sanitizeCodexAlphaSearchBody(body []byte) []byte {
+	fields := append([]string{"prompt_cache_key"}, unsupportedCodexClientFields...)
+	return deleteJSONObjectFields(body, fields)
 }
 
 func resolveCodexAlphaSearchURL(auth *coreauth.Auth) string {
@@ -5788,6 +5946,10 @@ func (s *relayServer) handleExecutorBody(c *gin.Context, spec *apiKeySpec, body 
 		writeAPIError(c, http.StatusUnauthorized, "missing or invalid API key", "invalid_api_key")
 		return
 	}
+	body = sanitizeUnsupportedCodexClientBody(body)
+	if c != nil && c.Request != nil {
+		sanitizeUnsupportedCodexClientHeaders(c.Request.Header)
+	}
 	model := requestBodyModel(body)
 	if model == "" {
 		writeAPIError(c, http.StatusBadRequest, "model is required", "invalid_request")
@@ -7721,6 +7883,8 @@ func buildExecutorRequest(c *gin.Context, body []byte, model string, sourceForma
 			}
 		}
 	}
+	body = sanitizeUnsupportedCodexClientBody(body)
+	sanitizeUnsupportedCodexClientHeaders(headers)
 	req := cliproxyexecutor.Request{
 		Model:    model,
 		Payload:  body,
