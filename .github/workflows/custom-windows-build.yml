@@ -1,0 +1,90 @@
+name: Custom Windows Build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: custom-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout selected custom branch
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          key: custom-windows
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecars/cockpit-cliproxy/go.mod
+          cache-dependency-path: sidecars/cockpit-cliproxy/go.sum
+
+      - name: Test Cockpit sidecar hot routing
+        working-directory: sidecars/cockpit-cliproxy
+        run: |
+          gofmt -w main.go main_test.go
+          git diff --exit-code -- main.go main_test.go
+          go test . -run 'Test(APIKeyPriorityStateOrdersFallbackAccountsWithoutRestart|RuntimeScopeAndPlanPriorityApplyWithoutRestart)$'
+
+      - name: Test CLIProxy config reload hook
+        working-directory: sidecars/cockpit-cliproxy/third_party/CLIProxyAPI
+        run: go test ./sdk/cliproxy
+
+      - name: Test Codex API route fingerprint
+        working-directory: src-tauri
+        run: cargo test codex_local_access::tests::sidecar_fingerprint
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # The focused tests are TypeScript files executed directly by Node.
+          # Node 24 strips erasable TypeScript syntax without a custom loader.
+          node-version: 24
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Run focused account-pool tests
+        run: node --test src/utils/codexImportPreferences.test.ts src/utils/codexLocalAccessAccounts.test.ts
+
+      - name: Type-check frontend
+        run: npm run typecheck
+
+      - name: Build unsigned Windows bundle
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx tauri build --ci --config src-tauri/tauri.ci.conf.json
+
+      - name: Record bundle checksums
+        shell: powershell
+        run: |
+          $bundle = (Resolve-Path target/release/bundle).Path
+          Get-ChildItem -Path $bundle -Recurse -File |
+            Get-FileHash -Algorithm SHA256 |
+            ForEach-Object {
+              $relative = $_.Path.Substring($bundle.Length + 1).Replace('\', '/')
+              "$($_.Hash)  $relative"
+            } |
+            Set-Content -Encoding utf8 (Join-Path $bundle SHA256SUMS.txt)
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-tools-custom-windows
+          retention-days: 30
+          if-no-files-found: error
+          path: target/release/bundle
